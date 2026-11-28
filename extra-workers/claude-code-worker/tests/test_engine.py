@@ -2,11 +2,13 @@
 # Copyright The Robinauts Authors
 
 """The engine without a Claude Code process: how it opens a session for a checkpoint, what it
-refuses before it runs anything, and what it forgets."""
+refuses before it runs anything, how it starts Claude Code again when it hangs or dies, and what
+it forgets."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import uuid
 from collections.abc import Mapping
@@ -16,11 +18,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from claude_agent_sdk import SessionMessage
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ProcessError,
+    ResultError,
+    ResultMessage,
+    SessionMessage,
+    SystemMessage,
+    TextBlock,
+)
 
 from robinauts.agent_engines.contract.domain import (
     AgentDefinition,
     CheckpointNotFoundError,
+    Done,
     EngineError,
     ModelConfig,
     ModelProviderConfig,
@@ -28,6 +40,7 @@ from robinauts.agent_engines.contract.domain import (
     ProviderKind,
     SessionExistsError,
     SessionNotFoundError,
+    TextDelta,
     UnknownModelError,
 )
 from robinauts.agent_engines.contract.ports import (
@@ -41,7 +54,12 @@ from robinauts.agent_engines.contract.ports import (
 )
 from robinauts_claude_worker import engine as engine_module
 from robinauts_claude_worker.checkpoints import Checkpoint, encode
-from robinauts_claude_worker.engine import ENGINE, ClaudeCodeEngine, init_claude_code
+from robinauts_claude_worker.engine import (
+    ENGINE,
+    RETRY_NOTICE,
+    ClaudeCodeEngine,
+    init_claude_code,
+)
 from robinauts_claude_worker.settings import Settings, SettingsError, settings_from
 from robinauts_worker_common.worktrees import Repositories, Repository, WorktreeError
 
@@ -369,3 +387,154 @@ def test_the_options_claude_code_is_started_with(tmp_path: Path) -> None:
     assert options.include_partial_messages is True
     custom = ClaudeCodeEngine(SETTINGS, replace(deployed, system_prompt="custom"))
     assert custom.options(tmp_path, agent, "m", {}, {}).system_prompt == "be brief"
+
+
+HANG = "hang"
+Play = tuple[list[object], object]
+"""What one start of Claude Code does: the messages it sends, then how it ends: ``None`` for
+the end of the turn, ``HANG`` for silence, or an error to raise."""
+
+
+def started(session: str) -> list[object]:
+    return [SystemMessage("init", {"session_id": session})]
+
+
+def answered(session: str) -> list[object]:
+    return [
+        *started(session),
+        AssistantMessage([TextBlock("done")], "m", session_id=session, uuid=A2),
+        ResultMessage("success", 1, 1, False, 1, session, result="done"),
+    ]
+
+
+class Starts:
+    """The SDK's client, stood in for: each start plays the next of ``plays`` and records the
+    options and the prompt it was started with."""
+
+    def __init__(self, *plays: Play) -> None:
+        self.plays = list(plays)
+        self.asked: list[tuple[ClaudeAgentOptions, str]] = []
+
+    def __call__(self, options: ClaudeAgentOptions) -> Started:
+        return Started(self, options, self.plays.pop(0))
+
+
+class Started:
+    def __init__(self, starts: Starts, options: ClaudeAgentOptions, play: Play) -> None:
+        self._starts = starts
+        self._options = options
+        self._play = play
+
+    async def __aenter__(self) -> Started:
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+    async def query(self, prompt: str) -> None:
+        self._starts.asked.append((self._options, prompt))
+
+    async def receive_response(self) -> Any:
+        messages, ending = self._play
+        for message in messages:
+            yield message
+        if ending == HANG:
+            await asyncio.Event().wait()
+        elif isinstance(ending, BaseException):
+            raise ending
+
+    async def interrupt(self) -> None:
+        pass
+
+
+def run_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    starts: Starts,
+    checkpoint_id: str | None = None,
+) -> list[object]:
+    monkeypatch.setattr(engine_module, "ClaudeSDKClient", starts)
+    engine = ClaudeCodeEngine(SETTINGS, container(tmp_path))
+    session = uuid.uuid4()
+    asyncio.run(engine.create(session))
+
+    async def collected() -> list[object]:
+        stream = engine.stream(
+            session,
+            AgentDefinition(""),
+            "do it",
+            model="opus",
+            checkpoint_id=checkpoint_id,
+            timeout_seconds=10.0,
+        )
+        return [event async for event in stream]
+
+    return asyncio.run(collected())
+
+
+def test_a_silent_claude_code_is_started_again_on_the_session_it_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A first turn: the retry resumes the new session, never opens it twice."""
+    monkeypatch.setattr(engine_module, "HANG_SECONDS", 0.05)
+    starts = Starts((started(SESSION), HANG), (answered(SESSION), None))
+    with caplog.at_level(logging.WARNING):
+        events = run_turn(tmp_path, monkeypatch, starts)
+    assert events == [TextDelta(RETRY_NOTICE), Done("done", encode(Checkpoint(SESSION, A2)))]
+    (first_options, first_prompt), (retry_options, retry_prompt) = starts.asked
+    assert first_options.session_id is not None
+    assert first_prompt == "do it"
+    assert retry_options.resume == SESSION
+    assert retry_options.session_id is None
+    assert "(no output for 0.05s)" in retry_prompt
+    assert retry_prompt.endswith("\n\ndo it")
+    assert f"start 1/4 of session {SESSION}" in caplog.text
+    assert "do it" not in caplog.text
+
+
+def test_a_forked_turn_whose_process_failed_resumes_the_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def messages(*_: Any, **__: Any) -> list[SessionMessage]:
+        return transcript(("user", U1), ("assistant", A1), ("user", U1), ("assistant", A2))
+
+    monkeypatch.setattr(engine_module, "get_session_messages", messages)
+    forked = str(uuid.uuid4())
+    starts = Starts(
+        (started(forked), ProcessError("Command failed", exit_code=1, stderr="said")),
+        (answered(forked), None),
+    )
+    events = run_turn(tmp_path, monkeypatch, starts, encode(Checkpoint(SESSION, A1)))
+    assert events[-1] == Done("done", encode(Checkpoint(forked, A2)))
+    (first_options, _), (retry_options, retry_prompt) = starts.asked
+    assert first_options.fork_session
+    assert first_options.resume == SESSION
+    assert retry_options.resume == forked
+    assert not retry_options.fork_session
+    assert retry_options.resume_session_at is None
+    assert "(Claude Code exited with code 1)" in retry_prompt
+    assert "said" not in retry_prompt
+
+
+def test_a_turn_fails_once_its_retries_are_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dead before it named a session, each start opens the turn's new session again."""
+    monkeypatch.setattr(engine_module, "RETRIES", 2)
+    starts = Starts(*[([], ProcessError("Command failed", exit_code=2))] * 3)
+    with pytest.raises(EngineError, match="exited with code 2, after 2 retries"):
+        run_turn(tmp_path, monkeypatch, starts)
+    assert len(starts.asked) == 3
+    assert len({options.session_id for options, _ in starts.asked}) == 1
+    assert all(options.resume is None for options, _ in starts.asked)
+
+
+def test_an_error_result_is_not_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SDK's ``ResultError`` is a ``ProcessError``, yet a turn that ended on an error result
+    fails as before, on its first start."""
+    limited = ResultMessage("error_max_turns", 1, 1, True, 1, SESSION)
+    ended = ResultError("max turns", {"subtype": "error_max_turns"}, exit_code=1)
+    starts = Starts(([*started(SESSION), limited], ended))
+    with pytest.raises(EngineError, match="error_max_turns"):
+        run_turn(tmp_path, monkeypatch, starts)
+    assert len(starts.asked) == 1

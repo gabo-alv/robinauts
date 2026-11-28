@@ -254,6 +254,17 @@ failed turn leaves what it wrote; the next turn resumes before it, which cuts
 it off. The server's `turn_timeout_seconds`, stall detection, cancels and
 leases work as for every engine, since the worker is the server's own.
 
+Every start of Claude Code is watched. When it writes nothing, on its output
+or its standard error, for 600 seconds, or its process fails (it exits with a
+code other than 0, or the SDK loses it), the worker logs a warning, stops it
+and starts it again, up to 3 times in a turn, within the turn's
+`turn_timeout_seconds`. The retry resumes the session the failed start opened,
+a fork's new session included, with a prompt that says what happened and
+repeats what was asked. The chat reads "An error occurred, retrying last step"
+at each retry, and the answer keeps it. A refused credential, an error result
+such as the turn limit, a cancel and the turn's timeout are not retried. A tool
+that is silent for 600 seconds, a long build in `Bash` say, counts as a hang.
+
 Before Claude Code starts, the session's worktrees are made in its directory
 ([worker-common](../worker-common/README.md), "Repositories and worktrees"):
 at its first turn, of every repository of the flows' settings, or, when the
