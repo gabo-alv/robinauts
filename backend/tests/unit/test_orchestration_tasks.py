@@ -239,20 +239,23 @@ def test_a_pull_request_is_told_by_its_url(tasks: ModuleType, url: str, is_one: 
     assert bool(tasks.PULL_REQUEST.fullmatch(url)) is is_one
 
 
-def test_the_prompts_carry_the_task_and_ask_for_their_result_line(
+def test_the_prompts_carry_the_task_and_ask_for_how_each_one_ends(
     tasks: ModuleType,
 ) -> None:
     task = "Fix {the} bug"
     implement = tasks.IMPLEMENT_PROMPT.format(
-        repo="app", base="main", task=task, result=tasks.RESULT
+        repo="app", base="main", task=task, task_done=tasks.TASK_DONE
     )
     assert "Fix {the} bug" in implement
     assert "the folder `app`" in implement
     assert "started from main" in implement
     assert "git reset" not in implement
-    assert implement.rstrip().endswith(
-        'RESULT {"pr_url": "<the pull request\'s URL>", "branch": "<the branch you pushed>"}'
+    assert "Finish by calling the tool `task_done`" in implement
+    assert '{"pr_url": "<the pull request\'s URL>", "branch": "<the branch you pushed>"}' in (
+        implement
     )
+    assert 'status "blocked", and blocked_reason' in implement
+    assert "RESULT" not in implement
     review = tasks.REVIEW_PROMPT.format(
         pr_url="https://github.com/o/r/pull/1",
         repo="app",
@@ -274,3 +277,105 @@ def test_a_conversation_on_a_repository_carries_its_code_task(
         "task_key": "code_task/1",
         "repositories": {"app": {"branch": "develop"}},
     }
+
+
+def call(call_id: str, name: str = "task_done", **arguments: object) -> dict[str, object]:
+    return {"kind": "tool_call", "call_id": call_id, "name": name, "arguments": arguments}
+
+
+def result(call_id: str, is_error: bool = False) -> dict[str, object]:
+    return {"kind": "tool_result", "call_id": call_id, "text": "…", "is_error": is_error}
+
+
+def said(*parts: dict[str, object]) -> dict[str, object]:
+    return {"id": "m", "role": "assistant", "parts": list(parts)}
+
+
+DONE = {"status": "done", "summary": "s"}
+
+
+@pytest.mark.parametrize(
+    ("messages", "outcome"),
+    [
+        ([], None),
+        ([said({"kind": "text", "text": "RESULT {}"})], None),
+        ([said(call("a", **DONE))], None),
+        ([said(call("a", **DONE), result("a", is_error=True))], None),
+        ([said(call("a", name="search_sessions", **DONE), result("a"))], None),
+        ([said(call("a", **DONE), result("a"))], DONE),
+        ([said(call("a", name="mcp__robinauts__task_done", **DONE)), said(result("a"))], DONE),
+        # A tool server's own task_done is another tool.
+        ([said(call("a", name="mcp__other__task_done", **DONE), result("a"))], None),
+        (
+            [
+                said(call("a", status="blocked", summary="s", blocked_reason="r"), result("a")),
+                said(call("b", **DONE), result("b")),
+                said(call("c", summary="bad"), result("c", is_error=True)),
+            ],
+            DONE,
+        ),
+    ],
+)
+def test_the_outcome_is_the_last_task_done_call_whose_result_is_no_error(
+    tasks: ModuleType, messages: list[dict[str, object]], outcome: dict[str, object] | None
+) -> None:
+    assert tasks.task_outcome(messages) == outcome
+
+
+PR = "https://github.com/o/r/pull/7"
+
+
+def test_a_finished_task_hands_on_its_pull_request_branch_and_summary(
+    tasks: ModuleType,
+) -> None:
+    outcome = {
+        "status": "done",
+        "summary": "Fixed the bug.",
+        "outputs": {"pr_url": PR, "branch": "rb/7"},
+    }
+    assert tasks.implementation_of("c1", outcome) == {
+        "pr_url": PR,
+        "branch": "rb/7",
+        "summary": "Fixed the bug.",
+        "conversation_id": "c1",
+    }
+
+
+@pytest.mark.parametrize(
+    ("outcome", "problem"),
+    [
+        (None, "conversation c1 ended without calling task_done"),
+        (
+            {"status": "blocked", "summary": "s", "blocked_reason": "no push rights"},
+            "conversation c1 is blocked: no push rights",
+        ),
+        ({"status": "done", "summary": "s"}, "names no pull request"),
+        (
+            {"status": "done", "summary": "s", "outputs": {"pr_url": "<url>", "branch": "b"}},
+            "names no pull request",
+        ),
+        ({"status": "done", "summary": "s", "outputs": {"pr_url": PR}}, "names no branch"),
+    ],
+)
+def test_a_task_not_finished_with_a_pull_request_fails_with_why(
+    tasks: ModuleType, outcome: dict[str, object] | None, problem: str
+) -> None:
+    with pytest.raises(RuntimeError, match=problem):
+        tasks.implementation_of("c1", outcome)
+
+
+def test_a_task_done_call_counts_though_the_turn_failed_after_it(tasks: ModuleType) -> None:
+    failed = said(call("a", **DONE), result("a"))
+    failed["failed"] = True
+    assert tasks.outcome_of(opened(message("user", "do it"), failed)) == DONE
+
+
+def test_a_failed_turn_without_a_task_done_call_says_how_it_ended(tasks: ModuleType) -> None:
+    conversation = opened(message("user", "do it"), message("assistant", "Oops", failed=True))
+    with pytest.raises(RuntimeError, match="no answer to carry: its last turn ended failed"):
+        tasks.outcome_of(conversation)
+
+
+def test_an_answer_without_a_task_done_call_has_no_outcome(tasks: ModuleType) -> None:
+    conversation = opened(message("user", "do it"), message("assistant", "I opened it."))
+    assert tasks.outcome_of(conversation) is None

@@ -442,6 +442,7 @@ forbidden_modules = [
     "robinauts.agent_engines.langchain_engine",
     "robinauts.agent_engines.pydantic_ai_engine",
     "robinauts.tools.sessions",
+    "robinauts.tools.tasks",
     "robinauts.web",
 ]
 # The one part of web the worker may see: the HTTP its turn broker speaks to the server.
@@ -627,8 +628,16 @@ source_modules = [
     "robinauts.cli",
     "robinauts.tools.contract",
 ]
-forbidden_modules = ["robinauts.tools.sessions"]
-ignore_imports = ["robinauts.cli.composition -> robinauts.tools.sessions"]
+forbidden_modules = ["robinauts.tools.sessions", "robinauts.tools.tasks"]
+ignore_imports = [
+    "robinauts.cli.composition -> robinauts.tools.sessions",
+    "robinauts.cli.composition -> robinauts.tools.tasks",
+]
+
+[[tool.importlinter.contracts]]
+name = "no tool imports another"
+type = "independence"
+modules = ["robinauts.tools.sessions", "robinauts.tools.tasks"]
 
 # --- third-party libraries: where each may be imported ----------------------
 # The source is the whole package, so a module added tomorrow is inside the

@@ -47,7 +47,7 @@ from robinauts.shared_domain.domain import (
     StorageConfig,
     StorageKind,
 )
-from robinauts.tools import sessions
+from robinauts.tools import sessions, tasks
 from robinauts.tools.contract.ports import ToolProvider
 from robinauts.worker.agent_engine_store import PoolAgentEngineStore
 from robinauts.worker.engine_settings import SecretLookup, engine_settings
@@ -62,7 +62,7 @@ DATA_DIR_VARIABLE = "ROBINAUTS_DATA_DIR"
 
 def built_in_tools() -> dict[str, ToolProvider]:
     """This build's tools by id, loaded from a fixed list: the one place that names a tool."""
-    loaded = [sessions.load()]
+    loaded = [sessions.load(), tasks.load()]
     return {tool.id: tool for tool in loaded}
 
 
