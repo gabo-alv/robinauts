@@ -279,9 +279,14 @@ neither neorc nor Robinauts.
   the task in its session's worktree of the chosen repository, from the chosen
   branch, pushes the session's branch and opens a pull request against the
   chosen branch; a second conversation reads the pull request in its own
-  worktree and reviews it against the task. Each answer ends with a `RESULT`
-  line of JSON the handler reads: the pull request's URL and branch, then the
-  verdict, `approve` or `request_changes`, which is the run's output. The
+  worktree and reviews it against the task. The implementing conversation
+  finishes by calling `task_done`, the tool of the built-in `tasks` the agent
+  names, and the handler reads that call from the conversation: the pull
+  request's URL and branch in its outputs, and its summary, even when the turn
+  fails after the call. A conversation that makes no valid call, or says it is
+  blocked, fails the task. The review's
+  answer ends with a `RESULT` line of JSON the handler reads: the verdict,
+  `approve` or `request_changes`, which is the run's output. The
   worktrees, their branches and the push are the extra worker's, from the same
   `[repositories]` the form offers
   ([extra-workers/worker-common](../../extra-workers/worker-common/README.md),

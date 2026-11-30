@@ -31,6 +31,8 @@ import pytest
 from util import stack
 from util.controller_db import NO_DATABASE
 from util.desktop import appeared, gone
+from util.fake_openai import CallTool, FakeLocalGPTServer
+from util.fake_openai.echo_model import last_question
 
 pytestmark = pytest.mark.io
 
@@ -433,9 +435,10 @@ def test_a_flow_with_a_form_is_listed_with_its_values_and_started_with_them(
 def test_the_shipped_code_and_review_runs_its_form_s_inputs_to_the_implementing_agent(
     tmp_path: Path,
 ) -> None:
-    """On the echo engine, whose answer is no pull request: the run starts from the form with
-    the chosen agent and model, the implementing conversation opens on them, and the run fails
-    there, saying why. A real agent's run is for the metered tests."""
+    """On the echo engine, which calls no tool: the run starts from the form with the chosen
+    agent and model, the implementing conversation opens on them, and the run fails there,
+    saying why: the conversation ended without calling ``task_done``. A real agent's run is for
+    the metered tests."""
     flows = tmp_path / "flows"
     flows.mkdir()
     for name in ("code_and_review.yaml", "code_and_review.form.toml"):
@@ -469,7 +472,7 @@ def test_the_shipped_code_and_review_runs_its_form_s_inputs_to_the_implementing_
     assert run["status"] == "failed", run
     [implement] = tasks
     assert implement["handler"] == "robinauts_tasks:implement"
-    assert "names no pull request" in (implement["error"] or ""), implement
+    assert "ended without calling task_done" in (implement["error"] or ""), implement
     [implementing] = conversations
     assert implementing["agent"] == "echo"
     # The code task went beside the prompt, for the engine: the echo engine says it back.
@@ -478,6 +481,102 @@ def test_the_shipped_code_and_review_runs_its_form_s_inputs_to_the_implementing_
         "task_key": "code_task/1",
         "repositories": {"app": {"branch": "main"}},
     }
+
+
+CODER = """
+[model_providers.local_gpt]
+kind = "openai-compatible"
+base_url = "{base_url}"
+api_key_env = "LOCAL_GPT_KEY"
+
+[models.local_gpt]
+provider = "local_gpt"
+name = "fake-gpt"
+title = "Local GPT"
+
+[agents.coder]
+title = "Coder"
+system_prompt = ""
+models = ["local_gpt"]
+engine = "{engine}"
+tools = ["tasks"]
+"""
+
+PR = "https://github.com/o/r/pull/7"
+FINISHED = {
+    "status": "done",
+    "summary": "Fixed the bug.",
+    "outputs": {"pr_url": PR, "branch": "rb/7"},
+}
+BLOCKED = {"status": "blocked", "summary": "Not pushed.", "blocked_reason": "no push rights"}
+APPROVED = 'It does the task.\nRESULT {"verdict": "approve", "summary": "It does the task."}'
+
+CODING: dict[str, list[str | CallTool | Exception]] = {
+    # Told what was wrong with its first call, it calls again as it should, then answers.
+    "Fix the bug": [
+        CallTool("task_done", {"status": "done"}, call_id="call_wrong"),
+        CallTool("task_done", FINISHED, call_id="call_done"),
+        "Done.",
+    ],
+    # Its vendor refuses the call after the one it finished with: the work is done all the same.
+    "Fix the bug, then fail": [
+        CallTool("task_done", FINISHED, call_id="call_done"),
+        RuntimeError("the vendor refuses the call"),
+    ],
+    "Fix what you may not push": [CallTool("task_done", BLOCKED, call_id="call_blocked"), "No."],
+}
+"""What the implementing model does for each task, a step per tool result it has been sent."""
+
+
+class Coder:
+    """Implements each task of ``CODING`` as it says; asked to review, approves."""
+
+    def reply(self, messages: list[dict[str, Any]]) -> str | CallTool:
+        question = last_question(messages)
+        if question.startswith("Review the pull request"):
+            return APPROVED
+        [steps] = [steps for task, steps in CODING.items() if f"\n{task}\n" in question]
+        step = steps[sum(1 for m in messages if m["role"] == "tool")]
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+@pytest.mark.parametrize("engine", ["langchain", "pydantic-ai"])
+def test_the_shipped_code_and_review_ends_as_the_implementing_agent_s_task_done_says(
+    tmp_path: Path, engine: str
+) -> None:
+    """With an agent that names ``tasks``, on a fake model: a ``task_done`` call with the pull
+    request hands it to the review, and the run's output is the verdict, even when the turn
+    fails after the call; status ``blocked`` fails the run there, with the agent's reason."""
+    flows = tmp_path / "flows"
+    flows.mkdir()
+    for name in ("code_and_review.yaml", "code_and_review.form.toml"):
+        (flows / name).write_text((SHIPPED / name).read_text())
+    (flows / "flows.toml").write_text(PROBE_SETTINGS)
+    ended: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    with FakeLocalGPTServer(Coder()) as model:
+        config = tmp_path / "robinauts.toml"
+        config.write_text(CODER.format(base_url=model.base_url, engine=engine))
+        environment = {**environment_for(config, flows), "LOCAL_GPT_KEY": "not-a-real-key"}
+        with started(config, environment) as (url, _), stack.client(url) as api:
+            begun = {}
+            for task in CODING:
+                inputs = {"task": task, "repo_branch": "app@main", "model": "local_gpt"}
+                runs = "/robinauts/api/flows/code_and_review/runs"
+                made = api.post(runs, json={"inputs": {**inputs, "agent": "coder"}})
+                assert made.status_code == 201, made.text
+                begun[task] = made.json()["id"]
+            for task, run_id in begun.items():
+                run = finished_run(api, run_id)
+                ended[task] = (run, api.get(f"/neorc/runs/{run_id}/tasks").json()["tasks"])
+    for task in ("Fix the bug", "Fix the bug, then fail"):
+        run, tasks = ended[task]
+        assert run["status"] == "succeeded", (task, run, tasks)
+        assert (run["output"]["pr_url"], run["output"]["verdict"]) == (PR, "approve")
+    run, [implement] = ended["Fix what you may not push"]
+    assert run["status"] == "failed", run
+    assert "is blocked: no push rights" in (implement["error"] or ""), implement
 
 
 def test_a_form_that_does_not_fit_its_flow_is_refused_before_it_binds(

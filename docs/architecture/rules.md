@@ -38,7 +38,7 @@ no engine imports another
 ## Inside tools
 
 contract -> agent_engines.contract
-each tool (sessions) -> contract, agent_engines.contract
+each tool (sessions, tasks) -> contract, agent_engines.contract
 no tool imports another; only cli.composition imports a tool
 
 ## Inside controller

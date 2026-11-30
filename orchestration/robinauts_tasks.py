@@ -36,13 +36,19 @@ the model the run was started with:
 - **review**: a second conversation reads that pull request in its own worktree, against the
   task, and changes nothing.
 
-Each ends its answer with one ``RESULT`` line of JSON, which the handler reads: the pull
-request's URL, then the review's verdict. An answer without one, or with one that is not what
-was asked, fails the task with what it said. The worktrees, their branches and the push are
-the extra worker's, from the same ``[repositories]`` of ``flows.toml`` the form offers
-(``extra-workers/worker-common/README.md``, "Repositories and worktrees"); the agent reaches
-GitHub with the token its worker was given. The handlers hold none, and name the repository
-by its id there, which is the folder of its worktree.
+The implementing conversation finishes by calling the ``task_done`` tool (the agent names the
+``tasks`` tool), and the handler reads that call from the conversation: its status, its
+summary, and the pull request's URL and branch in its outputs. A conversation that made no
+valid call fails the task, and so does one that says it is blocked, with its reason. The
+review ends its answer with one ``RESULT`` line of JSON, which the handler reads for the
+verdict; an answer without one, or with one that is not what was asked, fails the task with
+what it said.
+
+The worktrees, their branches and the push are the extra worker's, from the same
+``[repositories]`` of ``flows.toml`` the form offers (``extra-workers/worker-common/README.md``,
+"Repositories and worktrees"); the agent reaches GitHub with the token its worker was given.
+The handlers hold none, and name the repository by its id there, which is the folder of its
+worktree.
 
 neorc delivers a task at least once: a task that runs again sends its message again. For the
 code and review, that is a second pull request.
@@ -88,7 +94,14 @@ HIT = re.compile(r"\bHIT\b", re.IGNORECASE)
 """How a verdict that ends the game is told apart from TOO LOW and TOO HIGH."""
 
 RESULT = "RESULT"
-"""What the line an answer ends with starts with, before its JSON."""
+"""What the line a review's answer ends with starts with, before its JSON."""
+
+TASK_DONE = "task_done"
+"""The tool a task's conversation finishes with (``robinauts.tools.tasks``)."""
+
+TASK_DONE_NAMES = frozenset({TASK_DONE, f"mcp__robinauts__{TASK_DONE}"})
+"""What a transcript calls it: its own name, or Claude Code's for a tool run in the worker. A
+tool server's ``task_done``, ``mcp__<server>__task_done``, is another tool, and does not count."""
 
 PULL_REQUEST = re.compile(r"https://[^/\s]+/[^/\s]+/[^/\s]+/pull/[0-9]+")
 """A pull request's URL, on GitHub or a GitHub Enterprise Server."""
@@ -120,9 +133,11 @@ Do it from start to finish:
    with the header `Authorization: Bearer $GITHUB_TOKEN`, where `<owner>/<name>` is the
    repository of `git remote get-url origin`.
 
-End your answer with exactly one line, and nothing after it:
+Finish by calling the tool `{task_done}`, as the last thing you do, and write nothing after it:
 
-{result} {{"pr_url": "<the pull request's URL>", "branch": "<the branch you pushed>"}}
+- once the pull request is open: status "done", a summary of what changed, and outputs
+  {{"pr_url": "<the pull request's URL>", "branch": "<the branch you pushed>"}};
+- if you cannot do the task: status "blocked", and blocked_reason saying why.
 """
 """What opens the implementing conversation. The worktree, its branch and the push are the
 extra worker's (``extra-workers/worker-common/README.md``, "Repositories and worktrees")."""
@@ -208,6 +223,20 @@ def result_of(answer: str) -> dict[str, Any]:
     raise RuntimeError(f"the answer ends with no {RESULT} line of JSON: {answer[-300:]!r}")
 
 
+def task_outcome(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The arguments of the conversation's last ``task_done`` call whose result is no error;
+    ``None`` when it made none. The tool checked them before it answered."""
+    parts = [part for message in messages for part in message["parts"]]
+    failed = {p["call_id"]: bool(p["is_error"]) for p in parts if p["kind"] == "tool_result"}
+    found = None
+    for part in parts:
+        if part["kind"] != "tool_call" or failed.get(part["call_id"], True):
+            continue
+        if part["name"] in TASK_DONE_NAMES:
+            found = part["arguments"]
+    return found
+
+
 def _first_agent() -> str:
     """The first agent the server offers: the one the workflow talks to, until it names one."""
     agents = _get("/api/agents")["items"]
@@ -254,6 +283,16 @@ def _latest_answer(conversation: str) -> tuple[str, str]:
     return answer_of(_get(f"/api/conversations/{conversation}"))
 
 
+def outcome_of(opened: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``task_done`` outcome of an opened conversation, whether or not its turn failed
+    after the call: the call is the record, and the work it reports is done. Without one, a
+    turn that failed says how it ended."""
+    outcome = task_outcome(opened["messages"])
+    if outcome is None:
+        answer_of(opened)
+    return outcome
+
+
 def _say(conversation: str, text: str) -> str:
     """Send ``text`` after the conversation's last answer, wait for the reply, and return it."""
     parent, _ = _latest_answer(conversation)
@@ -266,6 +305,23 @@ def code_task(repo: str, branch: str) -> dict[str, Any]:
     return {"task_key": CODE_TASK, "repositories": {repo: {"branch": branch}}}
 
 
+def _start(
+    text: str,
+    agent: str,
+    *,
+    model: str | None = None,
+    task_payload: dict[str, Any] | None = None,
+) -> str:
+    """Start a conversation with ``agent`` and ``text``, wait for its first turn to end, and
+    return its id. ``task_payload`` goes beside the text, for the agent's engine."""
+    body: dict[str, Any] = {"agent_id": agent, "text": text}
+    if task_payload is not None:
+        body["task_payload"] = task_payload
+    if model is not None:
+        body["model_id"] = model
+    return _run_turn("/api/turns", body)
+
+
 def _open(
     text: str,
     *,
@@ -276,12 +332,7 @@ def _open(
     """Start a conversation with ``agent``, else the first agent, and ``text``, and wait for its
     first answer. ``task_payload`` goes beside the text, for the agent's engine."""
     agent = agent or _first_agent()
-    body: dict[str, Any] = {"agent_id": agent, "text": text}
-    if task_payload is not None:
-        body["task_payload"] = task_payload
-    if model is not None:
-        body["model_id"] = model
-    conversation = _run_turn("/api/turns", body)
+    conversation = _start(text, agent, model=model, task_payload=task_payload)
     return {
         "agent_id": agent,
         "conversation_id": conversation,
@@ -363,28 +414,42 @@ def implement(
     task: str, repo_branch: str, model: str, agent: str, run: str | None = None
 ) -> dict[str, Any]:
     """Have ``agent``, on ``model``, do ``task`` in its worktree of the repository and open a
-    pull request against the branch; return the pull request, its branch and the
-    conversation."""
+    pull request against the branch; return the pull request, its branch, the agent's summary
+    and the conversation."""
     repo, base = split_repo_branch(repo_branch)
-    prompt = IMPLEMENT_PROMPT.format(repo=repo, base=base, task=task, result=RESULT)
+    prompt = IMPLEMENT_PROMPT.format(repo=repo, base=base, task=task, task_done=TASK_DONE)
     with acting_in(run):
-        opened = _open(prompt, model=model, agent=agent, task_payload=code_task(repo, base))
-    found = result_of(opened["answer"])
-    pr_url = found.get("pr_url")
-    branch = found.get("branch")
-    if not isinstance(pr_url, str) or not PULL_REQUEST.fullmatch(pr_url):
+        conversation = _start(prompt, agent, model=model, task_payload=code_task(repo, base))
+        opened = _get(f"/api/conversations/{conversation}")
+    done = implementation_of(conversation, outcome_of(opened))
+    return {"task": task, "repository": repo, "base": base, **done}
+
+
+def implementation_of(conversation: str, outcome: dict[str, Any] | None) -> dict[str, Any]:
+    """The pull request, its branch and the summary of a finished ``task_done`` call; a
+    conversation that made none, or says it is blocked, fails the task with why."""
+    if outcome is None:
         raise RuntimeError(
-            f"conversation {opened['conversation_id']} names no pull request: {found!r}"
+            f"conversation {conversation} ended without calling {TASK_DONE}"
+            " (an agent has it when it names the `tasks` tool)"
         )
+    if outcome.get("status") == "blocked":
+        reason = outcome.get("blocked_reason")
+        raise RuntimeError(f"conversation {conversation} is blocked: {reason}")
+    outputs = outcome.get("outputs")
+    outputs = outputs if isinstance(outputs, dict) else {}
+    pr_url = outputs.get("pr_url")
+    branch = outputs.get("branch")
+    if not isinstance(pr_url, str) or not PULL_REQUEST.fullmatch(pr_url):
+        raise RuntimeError(f"conversation {conversation} names no pull request: {outcome!r}")
     if not isinstance(branch, str) or not branch:
-        raise RuntimeError(f"conversation {opened['conversation_id']} names no branch: {found!r}")
+        raise RuntimeError(f"conversation {conversation} names no branch: {outcome!r}")
+    summary = outcome.get("summary")
     return {
-        "task": task,
-        "repository": repo,
-        "base": base,
         "pr_url": pr_url,
         "branch": branch,
-        "conversation_id": opened["conversation_id"],
+        "summary": summary if isinstance(summary, str) else "",
+        "conversation_id": conversation,
     }
 
 

@@ -73,6 +73,23 @@ The handlers send a `code_task/1` task payload beside the prompt, so the
 worker starts the worktree from the branch chosen in the form ("A code task"
 in that README); that branch must be one of the repository's `branches`.
 
+The agent finishes the task by calling the tool `task_done`, with its status,
+a summary, and the pull request's URL and branch in its outputs; the handler
+reads that call from the conversation, not the answer's text. The tool is the
+platform's own `tasks`, so the agent's table names it:
+
+```toml
+[agents.coder]
+# ...
+tools = ["tasks"]
+```
+
+A conversation that ends without a valid `task_done` call fails the task, and
+so does one that calls it with status `blocked`, with the reason it gave. A
+turn that fails after a valid call does not undo it: the call is the record,
+and the pull request it names is open. The call says the task is finished, not
+that it was done right: that is the review's to judge.
+
 Then **New run**, **Code and review**: the task in words, the repository and
 branch, the agent and the model. The run's output is the review's verdict and
 summary, with the pull request's URL and both conversations, which are in the
